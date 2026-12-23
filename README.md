@@ -1,100 +1,151 @@
-# Capstone sensor firmware
+# Capstone Urban Heat Island Sensor Node
 
-PlatformIO target: `esp32-s3-devkitc-1` (Arduino). Serial monitor: 115200 baud.
+A LiFePO₄-powered environmental monitoring node for outdoor urban heat island
+research in Malaysia. The ESP32-S3 records measurements on microSD and sends
+the latest sample to The Things Network (TTN) through a RAK3172 LoRaWAN modem.
+The local record continues through radio and Wi-Fi outages, so researchers can
+compare measurements collected on site with uplinks received by TTN.
 
-Use the board's native USB JTAG/serial port (shown as `/dev/cu.usbmodem...` on
-macOS). Firmware status and sensor reports use the same ESP32 console as the
-driver errors. After flashing, reopen the monitor and press RESET to capture
-startup.
+```mermaid
+flowchart LR
+    sensors["Environmental sensors"] --> esp["ESP32-S3"]
+    esp --> sd["microSD logs"]
+    esp -->|UART| modem["RAK3172"]
+    modem -->|AS923-1 LoRaWAN| gateway["RAK7289V2 gateway"]
+    gateway --> ttn["The Things Network"]
+    ttn -.-> loranoc["LoraNOC integration"]
+```
 
-## CJMCU-9808 temperature sensor wiring
+The deployment gateway runs ChirpStack Gateway OS. The node firmware is Arduino
+C++ built with PlatformIO. A dedicated FreeRTOS task takes the latest available
+sample from a one-item queue for each uplink.
 
-The CJMCU-9808 is an MCP9808 I2C temperature breakout. Connect it with power off,
-using the printed pin labels (header order varies by breakout):
+| Output | Default cadence | What it contains |
+| --- | --- | --- |
+| USB serial | At startup and every 30 seconds | Sensor readings and firmware status |
+| `/sensor_readings.csv` on microSD | At startup and every 60 seconds | Measurements, a local timestamp when available, and ESP32 uptime |
+| `/lorawan.log` on microSD | Written with scheduled CSV logging | Modem state, uplink attempts, LinkCheck results, and recovery events |
+| TTN uplink | When ready, then every 120 seconds | Latest sample as a 36-byte version-5 payload on FPort 10 |
 
-| CJMCU-9808 pin | ESP32-S3 connection |
-|---|---|
-| VDD / VCC / VIN | 3V3 (3.3 V) |
-| GND | GND |
-| SDA | GPIO9 |
-| SCL | GPIO8 |
-| A0, A1, A2 (if exposed) | GND, selecting address `0x18` |
-| ALERT / AL / INT | Leave unconnected |
+## Hardware and wiring
 
-SDA and SCL share the existing sensor bus; no extra GPIOs are needed. Power this
-breakout from 3.3 V so its I2C pull-ups use the ESP32's logic voltage. If address
-pads are already strapped low, keep them that way; do not bridge a pad strapped
-to VDD to ground. If your board has no address pins, retain its default address.
+| Sensor | Measurements | Interface |
+| --- | --- | --- |
+| SHT45 | Air temperature and relative humidity | I²C `0x44` |
+| CJMCU-9808 (MCP9808) | Temperature | I²C `0x18` |
+| GY-906 (MLX90614) | Infrared object temperature and sensor ambient temperature | I²C `0x5A` |
+| BME280 | Temperature, relative humidity, and pressure | I²C `0x76` or `0x77` |
+| MPU-6050 | Acceleration, angular velocity, and sensor temperature | I²C `0x69` |
+| DS3231 | Real-time clock and chip temperature | I²C `0x68` |
+| Solar irradiance sensor | Irradiance | RS-485 Modbus RTU |
+| Anemometer | Wind speed from pulses | GPIO7 |
 
-The firmware checks the manufacturer/device IDs at `0x18`, enables continuous
-conversion with 0.0625 C resolution, and prints `CJMCU-9808: ... C` at startup
-and every 30 seconds. Missing/read-failed sensors are marked invalid and
-retried at the next sample. Resolution is the measurement step, not accuracy.
+| Connection | ESP32-S3 pins |
+| --- | --- |
+| Shared I²C | SDA GPIO9, SCL GPIO8 |
+| RAK3172 modem | GPIO17 TX → modem UART2 RX, GPIO18 RX ← modem UART2 TX, common ground. ESP32 UART1 at 115200 baud, 8N1 |
+| RS-485 transceiver | GPIO5 TX → RX-I, GPIO4 RX ← TX-O, GPIO6 → RTS/direction control |
+| microSD over SPI | GPIO10 CS, GPIO11 SCK, GPIO12 MOSI, GPIO13 MISO |
+| Wind pulse input | GPIO7 with a 4.7–5.1 kΩ pull-up to 3.3 V |
 
-See the [Microchip MCP9808 datasheet](https://ww1.microchip.com/downloads/en/DeviceDoc/MCP9808-0.5C-Maximum-Accuracy-Digital-Temperature-Sensor-Data-Sheet-DS20005095B.pdf)
-for electrical requirements, addressing, and temperature register format.
+- Tie MPU-6050 AD0 high to select `0x69`. The DS3231 uses `0x68` on the same bus.
+- Connect the CJMCU-9808 breakout to 3.3 V and ground. Its SDA and SCL join the
+  shared bus. If its A0–A2 address pins are exposed, use the `0x18` strap
+  configuration and leave ALERT unconnected. Follow the breakout's pin labels
+  and existing address straps. [MCP9808 datasheet](https://ww1.microchip.com/downloads/en/DeviceDoc/MCP9808-0.5C-Maximum-Accuracy-Digital-Temperature-Sensor-Data-Sheet-DS20005095B.pdf)
+- The solar sensor defaults are 4800 baud, Modbus address 1, and holding
+  register `0x0000`. Match the constants to the installed transmitter. Set
+  `WIND_SENSOR_ENABLED` to `false` on a node without the wind sensor.
+  [Sensor configuration](src/main.cpp)
 
-## LoRaWAN uplink
+## Build and run
 
-The ESP32-S3 sends the latest sensor sample to The Things Network (TTN) through
-the RAK3172. It uses OTAA, Class A and ADR on AS923-1 and retains an existing
-local session when available. Explicit session loss triggers OTAA with a
-jittered exponential delay. An unconfirmed uplink is scheduled when the modem
-is ready and then every 120 seconds by default.
+### 1. Configure the node
 
-| ESP32-S3 | RAK3172 |
-|---|---|
-| GPIO17 (TX) | UART2 RX |
-| GPIO18 (RX) | UART2 TX |
-| GND | GND |
+Install PlatformIO Core or the PlatformIO IDE and open the project folder. If
+`include/secrets.h` is missing, create it from the example.
 
-The modem uses 115200 baud, 8N1. Use the TTN device's DevEUI, JoinEUI and AppKey in
-the ignored `include/secrets.h` file. If the file is absent, start with
-`include/secrets.example.h`. Use the existing [TTN uplink formatter](ttn-uplink-decoder.js)
-for the 36-byte version-5 payload on FPort 10. The formatter marks unavailable
-sensor groups and TTN supplies the receive timestamp.
-[RAK3172 modem setup](https://docs.rakwireless.com/product-categories/wisduo/rak3172-module/lorawan-modem-at-commands/)
+```sh
+cp include/secrets.example.h include/secrets.h
+```
 
-The firmware schedules a one-shot LinkCheck every 120 locally completed
-uplinks by default. A missed response is diagnostic evidence. Forced recovery
-for a suspected stale session is disabled by default. With 400 ms uplink dwell
-time, AS923 DR2 can carry up to 11 application bytes before MAC options. The
-firmware records a rejection and resumes with the next sample.
+Register the node with OTAA in TTN. Select an AS923-1 plan that matches the
+gateway's configured channels, and match the device's MAC and PHY versions
+to its RUI3 firmware. Enter the device credentials in the gitignored
+`include/secrets.h`.
 
-Serial records and `/lorawan.log` distinguish accepted commands, local TX
-completion and received network responses. Use TTN Live Data to measure
-application delivery. The [field guide](docs/lorawan-field-validation.md)
-documents the settings, airtime limits, gateway checks and deployment procedure.
+| Setting | Value |
+| --- | --- |
+| `CAPSTONE_LORAWAN_DEV_EUI` | DevEUI as 16 hexadecimal digits |
+| `CAPSTONE_LORAWAN_JOIN_EUI` | JoinEUI as 16 hexadecimal digits |
+| `CAPSTONE_LORAWAN_APP_KEY` | AppKey as 32 hexadecimal digits |
+| `CAPSTONE_WIFI_SSID`, `CAPSTONE_WIFI_PASSWORD` | Optional Wi-Fi credentials for NTP. Leave the password empty for an open network, or the SSID empty to disable NTP |
 
-## Wi-Fi time sync
+For a local sensor and SD test, leave the OTAA fields empty. With OTAA
+configured, the modem uses Class A, adaptive data rate (ADR), and unconfirmed uplinks.
+Install the JavaScript uplink formatter under **Payload formatters → Uplink**
+in TTN to get named sensor fields and validity flags. [TTN formatter](ttn-uplink-decoder.js)
 
-Set `CAPSTONE_WIFI_SSID` and leave `CAPSTONE_WIFI_PASSWORD` empty for an open
-network. An empty SSID disables NTP. The ESP32 starts time sync in the background
-and turns Wi-Fi off when it succeeds or times out. Failed attempts retry after
-60 seconds. Successful NTP sync sets the system clock and updates the DS3231
-when available. The firmware uses Malaysia time (UTC+8) for local timestamps.
+### 2. Build, upload, and open the console
 
-## Serial monitor and SD logging
+Connect the board through its native USB serial port, shown as
+`/dev/cu.usbmodem…` on macOS. Close the serial monitor before uploading.
 
-The serial monitor at 115200 baud lists responding sensors and their readings
-at startup and every 30 seconds. The SPI SD logger records readings to
-`/sensor_readings.csv` every 60 seconds. Sampling, SD logging, and LoRaWAN
-uplinks run independently of Wi-Fi and NTP.
+```sh
+pio run -e esp32-s3-devkitc-1
+pio run -e esp32-s3-devkitc-1 -t upload
+pio device monitor -b 115200
+```
 
-Unavailable readings appear as empty CSV fields. Set `WIND_SENSOR_ENABLED` to
-`false` in `src/main.cpp` when the wind sensor is absent. An unplugged pulse
-input and calm conditions both produce zero pulses.
+If the monitor opens after startup, press RESET to capture the boot output.
 
-Build and upload with PlatformIO, then open the serial monitor at 115200 baud.
+### 3. Verify the first sample
 
-### Host checks
+1. Look for `event=modem` with the RUI3 version and
+   `event=local_status value=joined` in the console.
+2. Check that the node adds a row to `/sensor_readings.csv`.
+3. In TTN **Live data**, look for an application uplink with `f_port=10` and
+   `payload_version=5` when the supplied formatter is active.
+   `event=local_tx_done` records a modem completion on the node.
+
+A hardware test delivered the full v5 payload to TTN at AS923-1 DR3
+(SF9/BW125). If the modem rejects a sample at DR2 and stays there, the firmware
+attempts DR3 once in the observed session at a subsequent scheduled slot. ADR
+continues to manage the rate. [Payload capacity and radio troubleshooting](docs/lorawan-field-validation.md#payload-capacity)
+
+## Working with the data
+
+Missing sensor readings appear as empty CSV fields. In the uplink, the
+version-5 validity mask identifies which sensor groups are present. The
+formatter also handles older version-3 and version-4 payloads.
+[Payload layout](specs/capstone_lorawan_payload_reverse_spec.md#payload-contract)
+
+CSV timestamps use Malaysia time (UTC+8) when a valid DS3231 reading or
+NTP-synchronized clock is available. Every CSV row includes `uptime_ms`.
+TTN timestamps represent network reception. Use those time bases when comparing
+local measurements with uplinks.
+
+The 120-second default can exceed the TTN Sandbox airtime allowance. The field
+guide covers airtime budgeting, gateway channel checks, deployment and
+rollback, and a 24-hour comparison of local records and TTN delivery.
+[Field validation guide](docs/lorawan-field-validation.md)
+
+## Development
+
+| File | Responsibility |
+| --- | --- |
+| [src/main.cpp](src/main.cpp) | Sensor acquisition, clock sync, SD logging, and payload encoding |
+| [src/rak3172.cpp](src/rak3172.cpp) | ESP32 UART, FreeRTOS task, and queues |
+| [src/rak-modem.cpp](src/rak-modem.cpp) | RUI3 command handling, session recovery, uplinks, and diagnostics |
+| [include/RakModem.h](include/RakModem.h) | Uplink cadence, LinkCheck, and recovery settings |
+| [ttn-uplink-decoder.js](ttn-uplink-decoder.js) | TTN uplink decoding |
+
+Run the host checks from the repository root with Python 3, Node.js, and
+`clang++` or a compatible compiler selected with `CXX`. The C++ checks use
+address and undefined-behavior sanitizers.
 
 ```sh
 python3 test/test-firmware.py
 python3 test/test-rak-recovery.py
 node test/test-ttn-uplink-decoder.js
 ```
-
-The firmware and RAK3172 host tests use `clang++` (or `CXX`) with address and
-undefined-behavior sanitizers. A board and gateway are needed to verify a live
-TTN join and uplink.
